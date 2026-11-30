@@ -776,6 +776,7 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
           onFileDeleted={onFileDeleted}
           onFileRenamed={onFileRenamed}
           workspaceId={workspaceId}
+          changedByPath={changedByPath}
         />
       ))}
     </div>
