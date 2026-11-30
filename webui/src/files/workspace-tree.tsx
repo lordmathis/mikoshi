@@ -683,7 +683,7 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
           className="py-1 px-2 rounded-md bg-accent/50 space-y-1"
           onBlur={(e) => {
             if (
-              !e.currentTarget.contains(e.relatedTarget as Node) &&
+              !e.currentTarget.contains(e.relatedTarget) &&
               !commitMessage.trim()
             ) {
               setIsCommitting(false);
