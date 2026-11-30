@@ -219,6 +219,13 @@ export interface Skill {
   exists: boolean;
 }
 
+export interface ChangedFile {
+  path: string;
+  index_status: string;
+  worktree_status: string;
+  orig_path: string | null;
+}
+
 export interface GitStatus {
   branch: string;
   staged: number;
@@ -226,6 +233,7 @@ export interface GitStatus {
   untracked: number;
   ahead: number | null;
   behind: number | null;
+  files: ChangedFile[];
 }
 
 export interface GitResult {
@@ -668,10 +676,24 @@ class ApiClient {
     return this.request(`/workspaces/${workspaceId}/git/status`);
   }
 
-  async gitCommit(workspaceId: string, message: string): Promise<GitResult> {
+  async gitDiff(workspaceId: string): Promise<string> {
+    const url = `${this.baseURL}/workspaces/${workspaceId}/git/diff`;
+    const response = await this.guardedFetch(url);
+    await this.assertOk(response);
+    return response.text();
+  }
+
+  async gitCommit(workspaceId: string, message: string, paths?: string[]): Promise<GitResult> {
     return this.request(`/workspaces/${workspaceId}/git/commit`, {
       method: 'POST',
-      body: JSON.stringify({ message }),
+      body: JSON.stringify(paths ? { message, paths } : { message }),
+    });
+  }
+
+  async gitDiscard(workspaceId: string, paths: string[]): Promise<GitResult> {
+    return this.request(`/workspaces/${workspaceId}/git/discard`, {
+      method: 'POST',
+      body: JSON.stringify({ paths }),
     });
   }
 

@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Folder, File, ChevronRight, ChevronDown, Loader2, Pencil, Trash2, Plus, ArrowDownFromLine, ArrowUpFromLine, Check, GitBranch } from "lucide-react";
-import { api, type FileNode } from "../lib/api.ts";
+import { Folder, File, ChevronRight, ChevronDown, Loader2, Pencil, Trash2, Plus, ArrowDownFromLine, ArrowUpFromLine, Check, GitBranch, FileDiff, Undo2 } from "lucide-react";
+import { api, type ChangedFile, type FileNode } from "../lib/api.ts";
 import { showError } from "../lib/show-error.ts";
 import { EmptyState } from "../shared/empty-state.tsx";
+import { DiffPane } from "./diff-pane.tsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "../ui/dropdown-menu.tsx";
 import { useGit } from "./use-git.ts";
 
@@ -17,6 +18,21 @@ interface WorkspaceTreeProps {
   hasRepo?: boolean;
 }
 
+function changedLetter(f: ChangedFile): string {
+  if (f.index_status === "?") return "U";
+  if (f.index_status !== " ") return f.index_status;
+  return f.worktree_status !== " " ? f.worktree_status : "M";
+}
+
+const changedColor: Record<string, string> = {
+  M: "text-primary",
+  A: "text-cp-green",
+  U: "text-cp-green",
+  D: "text-cp-red",
+  R: "text-cp-cyan",
+  C: "text-cp-cyan",
+};
+
 function TreeNode({
   node,
   level,
@@ -28,6 +44,7 @@ function TreeNode({
   onFileDeleted,
   onFileRenamed,
   workspaceId,
+  changedByPath,
 }: {
   node: FileNode;
   level: number;
@@ -39,6 +56,7 @@ function TreeNode({
   onFileDeleted: (path: string) => void;
   onFileRenamed: (oldPath: string, newPath: string) => void;
   workspaceId?: string | null;
+  changedByPath: Map<string, ChangedFile>;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [isRenaming, setIsRenaming] = useState(false);
@@ -48,6 +66,9 @@ function TreeNode({
   const isDir = node.type === "dir";
   const isActive = activeFilePath === node.path;
   const isLoading = loadingPaths.has(node.path);
+  const changedFile = isDir ? undefined : changedByPath.get(node.path);
+  const dirHasChanges =
+    isDir && [...changedByPath.keys()].some((p) => p.startsWith(node.path + "/"));
 
   useEffect(() => {
     if (isRenaming && renameInputRef.current) {
@@ -208,6 +229,17 @@ function TreeNode({
         ) : (
           <span className="text-sm truncate min-w-0 flex-1">{node.name}</span>
         )}
+        {changedFile && (
+          <span
+            className={`text-[10px] font-mono flex-shrink-0 ${changedColor[changedLetter(changedFile)] ?? "text-primary"}`}
+            title={`${node.path}: ${changedLetter(changedFile)}`}
+          >
+            {changedLetter(changedFile)}
+          </span>
+        )}
+        {dirHasChanges && (
+          <span className="h-1.5 w-1.5 rounded-full bg-primary flex-shrink-0" title="Contains changes" />
+        )}
         {!isRenaming && (
           <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0">
             <button
@@ -244,6 +276,7 @@ function TreeNode({
               onFileDeleted={onFileDeleted}
               onFileRenamed={onFileRenamed}
               workspaceId={workspaceId}
+              changedByPath={changedByPath}
             />
           ))}
         </div>
@@ -260,6 +293,8 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
   const [isRootDragOver, setIsRootDragOver] = useState(false);
   const [isCommitting, setIsCommitting] = useState(false);
   const [commitMessage, setCommitMessage] = useState("");
+  const [commitSelection, setCommitSelection] = useState<Set<string>>(new Set());
+  const [confirmDiscard, setConfirmDiscard] = useState<string | null>(null);
   const [flashBtn, setFlashBtn] = useState<string | null>(null);
   const [shakeBtn, setShakeBtn] = useState<string | null>(null);
   const newFileInputRef = useRef<HTMLInputElement>(null);
@@ -376,7 +411,13 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
   };
 
   const submitCommit = async (msg: string) => {
-    const result = await git.commit(msg);
+    const changedPaths = (git.status?.files ?? []).map((f) => f.path);
+    const selected = changedPaths.filter((p) => commitSelection.has(p));
+    const paths =
+      selected.length > 0 && selected.length < changedPaths.length
+        ? selected
+        : undefined;
+    const result = await git.commit(msg, paths);
     if (result.success) {
       setFlashBtn("commit");
       await onRefreshTree();
@@ -385,20 +426,67 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
     }
   };
 
+  const toggleCommitPath = (path: string) => {
+    setCommitSelection((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) {
+        next.delete(path);
+      } else {
+        next.add(path);
+      }
+      return next;
+    });
+  };
+
+  const handleDiscard = async (path: string) => {
+    if (confirmDiscard !== path) {
+      setConfirmDiscard(path);
+      return;
+    }
+    setConfirmDiscard(null);
+    const result = await git.discard([path]);
+    if (result.success) {
+      setCommitSelection((prev) => {
+        const next = new Set(prev);
+        next.delete(path);
+        return next;
+      });
+      await onRefreshTree();
+    } else {
+      showError(`Failed to discard "${path}": ${result.output}`);
+    }
+  };
+
   const handleCommitKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter") {
       const msg = commitMessage.trim();
       if (!msg) return;
+      const changedPaths = (git.status?.files ?? []).map((f) => f.path);
+      if (
+        changedPaths.length > 0 &&
+        !changedPaths.some((p) => commitSelection.has(p))
+      ) {
+        return;
+      }
       setIsCommitting(false);
       setCommitMessage("");
+      setConfirmDiscard(null);
       void submitCommit(msg);
     } else if (e.key === "Escape") {
       setIsCommitting(false);
       setCommitMessage("");
+      setConfirmDiscard(null);
     }
   };
 
   const gitStatus = git.status;
+  const changedByPath = new Map<string, ChangedFile>();
+  for (const f of gitStatus?.files ?? []) {
+    changedByPath.set(f.path, f);
+    if (f.orig_path) {
+      changedByPath.set(f.orig_path, f);
+    }
+  }
   const totalChanges = gitStatus
     ? gitStatus.staged + gitStatus.unstaged + gitStatus.untracked
     : 0;
@@ -476,11 +564,25 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
           <>
             <button
               className={btnClass("commit")}
-              onClick={() => setIsCommitting(true)}
+              onClick={() => {
+                setCommitSelection(
+                  new Set((git.status?.files ?? []).map((f) => f.path))
+                );
+                setConfirmDiscard(null);
+                setIsCommitting(true);
+              }}
               disabled={git.isLoading}
               title="Commit"
             >
               <Check className="h-3.5 w-3.5 text-foreground" />
+            </button>
+            <button
+              className={btnClass("diff")}
+              onClick={git.toggleDiff}
+              disabled={git.isLoading}
+              title="Show diff"
+            >
+              <FileDiff className={`h-3.5 w-3.5 ${git.showDiff ? "text-primary" : "text-foreground"}`} />
             </button>
             <button
               className={btnClass("pull")}
@@ -571,22 +673,76 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
           </div>
         )}
       </div>
+      {hasRepo && git.showDiff && (
+        <div className="py-1">
+          <DiffPane diff={git.diff} isLoading={git.isDiffLoading} />
+        </div>
+      )}
       {isCommitting && (
-        <div className="flex items-center gap-2 py-1 px-2 rounded-md bg-accent/50">
-          <Check className="h-4 w-4 text-foreground/70 flex-shrink-0" />
-          <input
-            ref={commitInputRef}
-            className="text-sm bg-transparent border-b border-primary outline-none flex-1 min-w-0"
-            placeholder="commit message"
-            value={commitMessage}
-            onChange={(e) => setCommitMessage(e.target.value)}
-            onKeyDown={handleCommitKeyDown}
-            onBlur={() => {
-              if (!commitMessage.trim()) {
-                setIsCommitting(false);
-              }
-            }}
-          />
+        <div
+          className="py-1 px-2 rounded-md bg-accent/50 space-y-1"
+          onBlur={(e) => {
+            if (
+              !e.currentTarget.contains(e.relatedTarget as Node) &&
+              !commitMessage.trim()
+            ) {
+              setIsCommitting(false);
+            }
+          }}
+        >
+          <div className="flex items-center gap-2">
+            <Check className="h-4 w-4 text-foreground/70 flex-shrink-0" />
+            <input
+              ref={commitInputRef}
+              className="text-sm bg-transparent border-b border-primary outline-none flex-1 min-w-0"
+              placeholder="commit message"
+              value={commitMessage}
+              onChange={(e) => setCommitMessage(e.target.value)}
+              onKeyDown={handleCommitKeyDown}
+            />
+          </div>
+          {(gitStatus?.files ?? []).length === 0 ? (
+            <div className="text-xs text-foreground/70 px-6">working tree clean</div>
+          ) : (
+            (gitStatus?.files ?? []).map((f) => {
+              const label = f.orig_path ? `${f.orig_path} → ${f.path}` : f.path;
+              const confirming = confirmDiscard === f.path;
+              return (
+                <label
+                  key={f.path}
+                  className="flex items-center gap-1.5 text-xs px-6 cursor-pointer"
+                >
+                  <input
+                    type="checkbox"
+                    className="accent-primary"
+                    checked={commitSelection.has(f.path)}
+                    onChange={() => toggleCommitPath(f.path)}
+                  />
+                  <span
+                    className={`font-mono text-[10px] flex-shrink-0 ${changedColor[changedLetter(f)] ?? "text-primary"}`}
+                  >
+                    {changedLetter(f)}
+                  </span>
+                  <span className="truncate min-w-0 flex-1">{label}</span>
+                  <button
+                    className="p-0.5 rounded hover:bg-accent/80 flex-shrink-0"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      void handleDiscard(f.path);
+                    }}
+                    title={confirming ? "Click again to confirm" : "Discard changes"}
+                  >
+                    {confirming ? (
+                      <span className="text-[10px] text-cp-red">sure?</span>
+                    ) : (
+                      <Undo2 className="h-3 w-3 text-foreground/70" />
+                    )}
+                  </button>
+                </label>
+              );
+            })
+          )}
         </div>
       )}
       {isCreating && (

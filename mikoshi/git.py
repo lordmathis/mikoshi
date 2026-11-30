@@ -3,7 +3,7 @@ import base64
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,14 @@ async def run_git(
 
 
 @dataclass
+class ChangedFile:
+    path: str
+    index_status: str
+    worktree_status: str
+    orig_path: str | None = None
+
+
+@dataclass
 class GitStatus:
     branch: str
     staged: int
@@ -82,6 +90,7 @@ class GitStatus:
     untracked: int
     ahead: int | None = None
     behind: int | None = None
+    files: list[ChangedFile] = field(default_factory=list)
 
 
 def _parse_status_header(header: str) -> tuple[str, int | None, int | None]:
@@ -158,28 +167,44 @@ class GitService:
         return {}
 
     async def status(self) -> GitStatus:
-        ok, output = await self._run_git(["status", "--porcelain", "-b"])
+        # -z gives NUL-separated entries with no path quoting or ` -> `
+        # rename syntax, so paths of any shape split unambiguously.
+        ok, output = await self._run_git(["status", "--porcelain", "-b", "-z"])
         if not ok:
             return GitStatus(branch="(unknown)", staged=0, unstaged=0, untracked=0)
 
-        lines = output.splitlines()
-        branch, ahead, behind = _parse_status_header(lines[0] if lines else "")
+        fields = output.split("\0")
+        branch, ahead, behind = _parse_status_header(fields[0] if fields else "")
 
         staged = 0
         unstaged = 0
         untracked = 0
-        for line in lines[1:]:
-            if not line:
+        files: list[ChangedFile] = []
+        i = 1
+        while i < len(fields):
+            entry = fields[i]
+            i += 1
+            if not entry:
                 continue
-            x = line[0]
-            y = line[1] if len(line) > 1 else " "
+            x = entry[0]
+            y = entry[1] if len(entry) > 1 else " "
+            path = entry[3:]
+            orig_path: str | None = None
+            if x in ("R", "C") and i < len(fields):
+                orig_path = fields[i]
+                i += 1
+            files.append(
+                ChangedFile(
+                    path=path, index_status=x, worktree_status=y, orig_path=orig_path
+                )
+            )
             if x == "?" and y == "?":
                 untracked += 1
-            else:
-                if x in ("M", "A", "D", "R", "C"):
-                    staged += 1
-                if y in ("M", "D"):
-                    unstaged += 1
+                continue
+            if x in ("M", "A", "D", "R", "C"):
+                staged += 1
+            if y in ("M", "D"):
+                unstaged += 1
 
         return GitStatus(
             branch=branch,
@@ -188,6 +213,7 @@ class GitService:
             untracked=untracked,
             ahead=ahead,
             behind=behind,
+            files=files,
         )
 
     async def status_porcelain(self) -> str:
@@ -198,13 +224,29 @@ class GitService:
         """Raw `git diff` output (or the error message)."""
         return (await self._run_git(["diff"]))[1]
 
+    async def diff_head(self) -> str:
+        """Raw `git diff HEAD` (staged + unstaged of tracked files).
+
+        Unlike `_run_git`-backed helpers, an empty diff stays an empty
+        string — the caller uses that to show "no changes".
+        """
+        try:
+            rc, stdout, stderr = await run_git(["diff", "HEAD"], cwd=self._dir)
+        except GitTimeout as e:
+            return str(e)
+        if rc != 0:
+            return stderr.strip() or f"exit code {rc}"
+        return stdout
+
     async def commit(
         self,
         message: str,
         git_user_name: str = "Mikoshi Agent",
         git_user_email: str = "agent@mikoshi",
+        paths: list[str] | None = None,
     ) -> GitResult:
-        ok, output = await self._run_git(["add", "-A"])
+        add_args = ["add", "-A"] if paths is None else ["add", "--", *paths]
+        ok, output = await self._run_git(add_args)
         if not ok:
             return GitResult(False, f"Error staging files: {output}")
 
@@ -272,3 +314,42 @@ class GitService:
                 args = ["push", "-u", "origin", branch]
         ok, output = await self._run_git(args, timeout=120, env=auth_env_vars)
         return GitResult(ok, output)
+
+    async def discard(self, paths: list[str]) -> GitResult:
+        """Reset tracked paths to HEAD and delete untracked ones.
+
+        Restore must cover both index and worktree, or staged-only changes
+        survive the discard.
+        """
+        status = await self.status()
+        by_path: dict[str, ChangedFile] = {}
+        for f in status.files:
+            by_path[f.path] = f
+            if f.orig_path:
+                by_path[f.orig_path] = f
+
+        tracked: list[str] = []
+        untracked: list[str] = []
+        for p in paths:
+            f = by_path.get(p)
+            if f is None:
+                return GitResult(False, f"Not a changed file: {p}")
+            if f.index_status == "?":
+                untracked.append(p)
+                continue
+            for target in {f.path, f.orig_path}:
+                if target:
+                    tracked.append(target)
+
+        if tracked:
+            tracked = list(dict.fromkeys(tracked))
+            ok, output = await self._run_git(
+                ["restore", "--source=HEAD", "--staged", "--worktree", "--", *tracked]
+            )
+            if not ok:
+                return GitResult(False, output)
+        if untracked:
+            ok, output = await self._run_git(["clean", "-f", "--", *untracked])
+            if not ok:
+                return GitResult(False, output)
+        return GitResult(True, f"Discarded {len(paths)} path(s)")

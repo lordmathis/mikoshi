@@ -1,4 +1,5 @@
 import logging
+import os
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -36,6 +37,11 @@ class RenameFileRequest(BaseModel):
 
 class GitCommitRequest(BaseModel):
     message: str
+    paths: Optional[list[str]] = None
+
+
+class GitDiscardRequest(BaseModel):
+    paths: list[str]
 
 
 class GitCheckoutRequest(BaseModel):
@@ -269,6 +275,15 @@ async def _build_git_service(
     return svc, auth_env_vars
 
 
+def _validate_git_paths(root: str, paths: list[str]):
+    for path in paths:
+        if not path or path.startswith("-"):
+            raise HTTPException(status_code=400, detail=f"Invalid path: {path}")
+        real = os.path.realpath(os.path.join(root, path))
+        if not (real == root or real.startswith(root + os.sep)):
+            raise HTTPException(status_code=400, detail=f"Path is outside the workspace: {path}")
+
+
 @router.get("/{workspace_id}/git/status")
 async def git_status(request: Request, workspace_id: str):
     svc, _ = await _build_git_service(request, workspace_id)
@@ -280,17 +295,35 @@ async def git_status(request: Request, workspace_id: str):
         "untracked": status.untracked,
         "ahead": status.ahead,
         "behind": status.behind,
+        "files": [
+            {
+                "path": f.path,
+                "index_status": f.index_status,
+                "worktree_status": f.worktree_status,
+                "orig_path": f.orig_path,
+            }
+            for f in status.files
+        ],
     }
+
+
+@router.get("/{workspace_id}/git/diff")
+async def git_diff(request: Request, workspace_id: str):
+    svc, _ = await _build_git_service(request, workspace_id)
+    return PlainTextResponse(await svc.diff_head())
 
 
 @router.post("/{workspace_id}/git/commit")
 async def git_commit(request: Request, workspace_id: str, body: GitCommitRequest):
     svc, _ = await _build_git_service(request, workspace_id)
+    if body.paths is not None and not body.paths:
+        raise HTTPException(status_code=400, detail="No files selected")
     app_config = request.app.state.app_config
     result = await svc.commit(
         body.message,
         app_config.workspace.git_user_name,
         app_config.workspace.git_user_email,
+        paths=body.paths,
     )
     return {"success": result.success, "output": result.output}
 
@@ -333,6 +366,17 @@ async def git_pull(request: Request, workspace_id: str):
 async def git_push(request: Request, workspace_id: str):
     svc, auth_env_vars = await _build_git_service(request, workspace_id)
     result = await svc.push(auth_env_vars)
+    return {"success": result.success, "output": result.output}
+
+
+@router.post("/{workspace_id}/git/discard")
+async def git_discard(request: Request, workspace_id: str, body: GitDiscardRequest):
+    svc, _ = await _build_git_service(request, workspace_id)
+    workspace_service = _get_workspace_service(request)
+    _validate_git_paths(workspace_service.get_workspace_path(workspace_id), body.paths)
+    result = await svc.discard(body.paths)
+    if result.success and workspace_service.indexer:
+        workspace_service.indexer.notify_sync(workspace_id)
     return {"success": result.success, "output": result.output}
 
 

@@ -101,8 +101,8 @@ class TestAuthEnv:
 
 class TestStatusParsing:
     @pytest.mark.asyncio
-    async def test_porcelain_counts(self):
-        output = "## main...origin/main\nM  a.py\n?? b.py\n M c.py\n"
+    async def test_porcelain_counts_and_files(self):
+        output = "## main...origin/main\0M  a.py\0?? b.py\0 M c.py\0"
 
         with patch("mikoshi.git.run_git", new=AsyncMock(return_value=(0, output, ""))):
             status = await _svc().status()
@@ -113,6 +113,49 @@ class TestStatusParsing:
         assert status.untracked == 1
         assert status.ahead == 0
         assert status.behind == 0
+        assert [(f.path, f.index_status, f.worktree_status) for f in status.files] == [
+            ("a.py", "M", " "),
+            ("b.py", "?", "?"),
+            ("c.py", " ", "M"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_rename_entry_parses_orig_path(self):
+        output = "## main\0R  new.txt\0old.txt\0"
+
+        with patch("mikoshi.git.run_git", new=AsyncMock(return_value=(0, output, ""))):
+            status = await _svc().status()
+
+        assert status.staged == 1
+        assert len(status.files) == 1
+        f = status.files[0]
+        assert (f.path, f.orig_path) == ("new.txt", "old.txt")
+
+    @pytest.mark.asyncio
+    async def test_z_format_against_real_repo(self, tmp_path):
+        # Real subprocess: pins the -z wire format (no quoting, rename as
+        # PATH\0ORIG) against actual git behavior.
+        (tmp_path / "base.txt").write_text("a\n")
+        for args in (
+            ["init", "-q", str(tmp_path)],
+            ["-C", str(tmp_path), "config", "user.email", "t@t"],
+            ["-C", str(tmp_path), "config", "user.name", "t"],
+            ["-C", str(tmp_path), "add", "-A"],
+            ["-C", str(tmp_path), "commit", "-qm", "init"],
+            ["-C", str(tmp_path), "mv", "base.txt", "moved.txt"],
+            ["-C", str(tmp_path), "checkout", "-q", "-b", "feat"],
+        ):
+            rc, _, stderr = await run_git(args)
+            assert rc == 0, stderr
+        (tmp_path / "spaced file.txt").write_text("new\n")
+
+        status = await GitService(str(tmp_path), "ws").status()
+
+        by_path = {f.path: f for f in status.files}
+        assert by_path["moved.txt"].index_status == "R"
+        assert by_path["moved.txt"].orig_path == "base.txt"
+        assert by_path["spaced file.txt"].index_status == "?"
+        assert status.branch == "feat"
 
     @pytest.mark.asyncio
     async def test_failure_returns_unknown(self):
@@ -178,6 +221,39 @@ class TestAheadBehindParsing:
         status = await self._status("## v1.0...origin/v1.0 [ahead 1]\n")
         assert status.branch == "v1.0"
         assert status.ahead == 1
+
+
+class TestDiffHead:
+    @pytest.mark.asyncio
+    async def test_returns_stdout_verbatim(self):
+        with patch(
+            "mikoshi.git.run_git",
+            new=AsyncMock(return_value=(0, "diff --git a/f b/f\n+line\n", "")),
+        ):
+            assert "+line" in await _svc().diff_head()
+
+    @pytest.mark.asyncio
+    async def test_empty_diff_stays_empty(self):
+        # `_run_git` would return "(no output)" here; the diff endpoint
+        # needs an empty string to mean "no changes".
+        with patch("mikoshi.git.run_git", new=AsyncMock(return_value=(0, "", ""))):
+            assert await _svc().diff_head() == ""
+
+    @pytest.mark.asyncio
+    async def test_failure_returns_stderr(self):
+        with patch(
+            "mikoshi.git.run_git",
+            new=AsyncMock(return_value=(128, "", "fatal: not a git repository")),
+        ):
+            assert "not a git repository" in await _svc().diff_head()
+
+    @pytest.mark.asyncio
+    async def test_timeout_returns_message(self):
+        with patch(
+            "mikoshi.git.run_git",
+            new=AsyncMock(side_effect=GitTimeout("git diff timed out")),
+        ):
+            assert "timed out" in await _svc().diff_head()
 
 
 class TestCheckoutAndBranches:
@@ -299,3 +375,92 @@ class TestPushUpstreamFallback:
         result, calls = await self._push([(0, "HEAD\n", "")])
         assert result.success is True
         assert calls[-1] == ["push"]
+
+
+class TestSelectiveCommitAndDiscard:
+    async def _make_repo(self, tmp_path) -> GitService:
+        (tmp_path / "tracked.txt").write_text("base\n")
+        svc = GitService(str(tmp_path), "ws")
+        for args in (
+            ["init", "-q", str(tmp_path)],
+            ["-C", str(tmp_path), "config", "user.email", "t@t"],
+            ["-C", str(tmp_path), "config", "user.name", "t"],
+            ["-C", str(tmp_path), "add", "-A"],
+            ["-C", str(tmp_path), "commit", "-qm", "init"],
+        ):
+            rc, _, stderr = await run_git(args)
+            assert rc == 0, stderr
+        return svc
+
+    @pytest.mark.asyncio
+    async def test_selective_commit_stages_only_listed_paths(self, tmp_path):
+        svc = await self._make_repo(tmp_path)
+        (tmp_path / "tracked.txt").write_text("changed\n")
+        (tmp_path / "other.txt").write_text("new\n")
+
+        result = await svc.commit("partial", paths=["other.txt"])
+
+        assert result.success is True
+        status = await svc.status()
+        changed = {f.path for f in status.files}
+        assert changed == {"tracked.txt"}
+        assert status.files[0].worktree_status == "M"
+
+    @pytest.mark.asyncio
+    async def test_discard_tracked_reverts_to_head(self, tmp_path):
+        svc = await self._make_repo(tmp_path)
+        (tmp_path / "tracked.txt").write_text("changed\n")
+
+        result = await svc.discard(["tracked.txt"])
+
+        assert result.success is True
+        assert (tmp_path / "tracked.txt").read_text() == "base\n"
+        assert (await svc.status()).files == []
+
+    @pytest.mark.asyncio
+    async def test_discard_untracked_deletes_file(self, tmp_path):
+        svc = await self._make_repo(tmp_path)
+        (tmp_path / "untracked.txt").write_text("new\n")
+
+        result = await svc.discard(["untracked.txt"])
+
+        assert result.success is True
+        assert not (tmp_path / "untracked.txt").exists()
+        assert (await svc.status()).files == []
+
+    @pytest.mark.asyncio
+    async def test_discard_staged_added_removes_file(self, tmp_path):
+        svc = await self._make_repo(tmp_path)
+        (tmp_path / "added.txt").write_text("staged\n")
+        rc, _, stderr = await run_git(["-C", str(tmp_path), "add", "added.txt"])
+        assert rc == 0, stderr
+
+        result = await svc.discard(["added.txt"])
+
+        assert result.success is True
+        assert not (tmp_path / "added.txt").exists()
+        assert (await svc.status()).files == []
+
+    @pytest.mark.asyncio
+    async def test_discard_rename_restores_orig_path(self, tmp_path):
+        svc = await self._make_repo(tmp_path)
+        rc, _, stderr = await run_git(
+            ["-C", str(tmp_path), "mv", "tracked.txt", "moved.txt"]
+        )
+        assert rc == 0, stderr
+
+        result = await svc.discard(["moved.txt"])
+
+        assert result.success is True
+        assert (tmp_path / "tracked.txt").read_text() == "base\n"
+        assert not (tmp_path / "moved.txt").exists()
+        assert (await svc.status()).files == []
+
+    @pytest.mark.asyncio
+    async def test_discard_unknown_path_fails(self, tmp_path):
+        svc = await self._make_repo(tmp_path)
+
+        result = await svc.discard(["nope.txt"])
+
+        assert result.success is False
+        assert "nope.txt" in result.output

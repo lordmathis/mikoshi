@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from mikoshi.connectors.client_base import FileNode
-from mikoshi.git import GitBranch, GitResult, GitStatus
+from mikoshi.git import ChangedFile, GitBranch, GitResult, GitStatus
 from mikoshi.routes.workspaces import router as workspaces_router
 from mikoshi.workspace import WorkspaceError
 
@@ -387,7 +387,16 @@ class TestGitEndpoints:
     @pytest.mark.asyncio
     async def test_git_status(self, client, db):
         ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
-        mock_status = GitStatus(branch="main", staged=1, unstaged=0, untracked=2)
+        mock_status = GitStatus(
+            branch="main",
+            staged=1,
+            unstaged=0,
+            untracked=2,
+            files=[
+                ChangedFile(path="a.py", index_status="M", worktree_status=" "),
+                ChangedFile(path="b.py", index_status="?", worktree_status="?"),
+            ],
+        )
         with patch("mikoshi.routes.workspaces.GitService") as MockGit:
             MockGit.return_value.status = AsyncMock(return_value=mock_status)
             resp = await client.get(f"/api/workspaces/{ws.id}/git/status")
@@ -396,6 +405,32 @@ class TestGitEndpoints:
         assert data["branch"] == "main"
         assert data["staged"] == 1
         assert data["untracked"] == 2
+        assert data["files"] == [
+            {
+                "path": "a.py",
+                "index_status": "M",
+                "worktree_status": " ",
+                "orig_path": None,
+            },
+            {
+                "path": "b.py",
+                "index_status": "?",
+                "worktree_status": "?",
+                "orig_path": None,
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_git_diff(self, client, db):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        with patch("mikoshi.routes.workspaces.GitService") as MockGit:
+            MockGit.return_value.diff_head = AsyncMock(
+                return_value="diff --git a/a.txt b/a.txt\n+hello\n"
+            )
+            resp = await client.get(f"/api/workspaces/{ws.id}/git/diff")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/plain")
+        assert "+hello" in resp.text
 
     @pytest.mark.asyncio
     async def test_git_commit_uses_app_config(self, client, db, app_config):
@@ -411,9 +446,37 @@ class TestGitEndpoints:
                 "initial",
                 app_config.workspace.git_user_name,
                 app_config.workspace.git_user_email,
+                paths=None,
             )
         assert resp.status_code == 200
         assert resp.json()["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_git_commit_with_paths(self, client, db, app_config):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        mock_result = GitResult(success=True, output="committed")
+        with patch("mikoshi.routes.workspaces.GitService") as MockGit:
+            MockGit.return_value.commit = AsyncMock(return_value=mock_result)
+            resp = await client.post(
+                f"/api/workspaces/{ws.id}/git/commit",
+                json={"message": "partial", "paths": ["a.txt", "sub/b.txt"]},
+            )
+            MockGit.return_value.commit.assert_called_once_with(
+                "partial",
+                app_config.workspace.git_user_name,
+                app_config.workspace.git_user_email,
+                paths=["a.txt", "sub/b.txt"],
+            )
+        assert resp.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_git_commit_empty_paths_rejected(self, client, db):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        resp = await client.post(
+            f"/api/workspaces/{ws.id}/git/commit",
+            json={"message": "x", "paths": []},
+        )
+        assert resp.status_code == 400
 
     @pytest.mark.asyncio
     async def test_git_pull(self, client, db):
@@ -425,6 +488,29 @@ class TestGitEndpoints:
         assert resp.status_code == 200
         assert resp.json()["success"] is True
         assert resp.json()["output"] == "already up to date"
+
+    @pytest.mark.asyncio
+    async def test_git_discard(self, client, db):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        mock_result = GitResult(success=True, output="Discarded 1 path(s)")
+        with patch("mikoshi.routes.workspaces.GitService") as MockGit:
+            MockGit.return_value.discard = AsyncMock(return_value=mock_result)
+            resp = await client.post(
+                f"/api/workspaces/{ws.id}/git/discard",
+                json={"paths": ["a.txt"]},
+            )
+        assert resp.status_code == 200
+        assert resp.json()["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_git_discard_rejects_escaping_path(self, client, db):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        for path in ("../outside.txt", "/etc/passwd", "-rf", "../../x"):
+            resp = await client.post(
+                f"/api/workspaces/{ws.id}/git/discard",
+                json={"paths": [path]},
+            )
+            assert resp.status_code == 400, path
 
     @pytest.mark.asyncio
     async def test_git_push(self, client, db):
