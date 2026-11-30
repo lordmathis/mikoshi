@@ -233,6 +233,12 @@ export interface GitResult {
   output: string;
 }
 
+export interface GitBranch {
+  name: string;
+  is_current: boolean;
+  is_remote: boolean;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -678,6 +684,17 @@ class ApiClient {
   async gitPush(workspaceId: string): Promise<GitResult> {
     return this.request(`/workspaces/${workspaceId}/git/push`, {
       method: 'POST',
+    });
+  }
+
+  async gitBranches(workspaceId: string): Promise<{ branches: GitBranch[] }> {
+    return this.request(`/workspaces/${workspaceId}/git/branches`);
+  }
+
+  async gitCheckout(workspaceId: string, branch: string, create = false): Promise<GitResult> {
+    return this.request(`/workspaces/${workspaceId}/git/checkout`, {
+      method: 'POST',
+      body: JSON.stringify({ branch, create }),
     });
   }
 }

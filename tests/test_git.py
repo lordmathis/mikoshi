@@ -231,6 +231,38 @@ class TestCheckoutAndBranches:
         assert "* main" in output
         assert "remotes/origin/main" in output
 
+    @pytest.mark.asyncio
+    async def test_list_branches_parses_local_and_remote(self):
+        with patch(
+            "mikoshi.git.run_git",
+            new=AsyncMock(
+                return_value=(
+                    0,
+                    "* main\n  other\n+ wt-branch\n  remotes/origin/main\n  remotes/origin/feature\n  remotes/origin/HEAD -> origin/main\n",
+                    "",
+                )
+            ),
+        ):
+            branches = await _svc().list_branches()
+
+        by_name = {b.name: b for b in branches}
+        assert by_name["main"].is_current is True
+        assert by_name["main"].is_remote is False
+        assert by_name["other"].is_current is False
+        assert by_name["wt-branch"].is_current is False
+        assert by_name["origin/main"].is_remote is True
+        assert by_name["origin/feature"].is_remote is True
+        assert "origin/HEAD" not in by_name
+        assert all(not b.is_current for b in branches if b.is_remote)
+
+    @pytest.mark.asyncio
+    async def test_list_branches_failure_returns_empty(self):
+        with patch(
+            "mikoshi.git.run_git",
+            new=AsyncMock(return_value=(128, "", "fatal: not a git repository")),
+        ):
+            assert await _svc().list_branches() == []
+
 
 class TestPushUpstreamFallback:
     async def _push(self, rev_parse_results):

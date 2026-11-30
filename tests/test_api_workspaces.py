@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from mikoshi.connectors.client_base import FileNode
-from mikoshi.git import GitResult, GitStatus
+from mikoshi.git import GitBranch, GitResult, GitStatus
 from mikoshi.routes.workspaces import router as workspaces_router
 from mikoshi.workspace import WorkspaceError
 
@@ -433,6 +433,49 @@ class TestGitEndpoints:
         with patch("mikoshi.routes.workspaces.GitService") as MockGit:
             MockGit.return_value.push = AsyncMock(return_value=mock_result)
             resp = await client.post(f"/api/workspaces/{ws.id}/git/push")
+        assert resp.status_code == 200
+        assert resp.json()["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_git_branches(self, client, db):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        mock_branches = [
+            GitBranch(name="main", is_current=True),
+            GitBranch(name="origin/feature", is_remote=True),
+        ]
+        with patch("mikoshi.routes.workspaces.GitService") as MockGit:
+            MockGit.return_value.list_branches = AsyncMock(return_value=mock_branches)
+            resp = await client.get(f"/api/workspaces/{ws.id}/git/branches")
+        assert resp.status_code == 200
+        assert resp.json()["branches"] == [
+            {"name": "main", "is_current": True, "is_remote": False},
+            {"name": "origin/feature", "is_current": False, "is_remote": True},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_git_checkout(self, client, db):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        mock_result = GitResult(success=True, output="Switched to branch 'feat'")
+        with patch("mikoshi.routes.workspaces.GitService") as MockGit:
+            MockGit.return_value.checkout = AsyncMock(return_value=mock_result)
+            resp = await client.post(
+                f"/api/workspaces/{ws.id}/git/checkout",
+                json={"branch": "feat"},
+            )
+            MockGit.return_value.checkout.assert_awaited_once_with("feat", False)
+        assert resp.status_code == 200
+        assert resp.json()["success"] is True
+
+    @pytest.mark.asyncio
+    async def test_git_checkout_failure_returns_success_false(self, client, db):
+        ws = db.create_workspace(name="ws", repo_url="https://example.com/repo")
+        mock_result = GitResult(success=False, output="error: pathspec 'nope' did not match")
+        with patch("mikoshi.routes.workspaces.GitService") as MockGit:
+            MockGit.return_value.checkout = AsyncMock(return_value=mock_result)
+            resp = await client.post(
+                f"/api/workspaces/{ws.id}/git/checkout",
+                json={"branch": "nope", "create": False},
+            )
         assert resp.status_code == 200
         assert resp.json()["success"] is False
 

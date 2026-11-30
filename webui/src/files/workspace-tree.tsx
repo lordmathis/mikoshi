@@ -1,8 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Folder, File, ChevronRight, ChevronDown, Loader2, Pencil, Trash2, Plus, ArrowDownFromLine, ArrowUpFromLine, Check } from "lucide-react";
+import { Folder, File, ChevronRight, ChevronDown, Loader2, Pencil, Trash2, Plus, ArrowDownFromLine, ArrowUpFromLine, Check, GitBranch } from "lucide-react";
 import { api, type FileNode } from "../lib/api.ts";
 import { showError } from "../lib/show-error.ts";
 import { EmptyState } from "../shared/empty-state.tsx";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "../ui/dropdown-menu.tsx";
 import { useGit } from "./use-git.ts";
 
 interface WorkspaceTreeProps {
@@ -363,6 +364,17 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
     }
   };
 
+  const handleGitCheckout = async (branch: string) => {
+    const result = await git.checkout(branch);
+    if (result.success) {
+      setFlashBtn("branch");
+      await onRefreshTree();
+    } else {
+      setShakeBtn("branch");
+      showError(`Failed to switch to "${branch}": ${result.output}`);
+    }
+  };
+
   const submitCommit = async (msg: string) => {
     const result = await git.commit(msg);
     if (result.success) {
@@ -405,6 +417,13 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
       statusDetail.push("in sync");
     }
   }
+
+  const localBranches = git.branches.filter((b) => !b.is_remote);
+  const remoteOnlyBranches = git.branches.filter(
+    (b) =>
+      b.is_remote &&
+      !localBranches.some((l) => l.name === b.name.replace(/^[^/]+\//, ""))
+  );
 
   const btnClass = (id: string) =>
     `p-1 rounded hover:bg-accent transition-colors [&:hover>svg]:text-accent-foreground ${flashBtn === id ? "cp-flash-success" : ""} ${shakeBtn === id ? "cp-shake-error" : ""}`;
@@ -494,7 +513,52 @@ export function WorkspaceTree({ tree, activeFilePath, onFileClick, workspaceId, 
             className="ml-auto flex items-center gap-1 text-xs"
             title={statusDetail.join(" — ")}
           >
-            <span className="text-foreground">{gitStatus.branch}</span>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  className={`flex items-center gap-1 rounded px-1 py-0.5 hover:bg-accent transition-colors [&:hover>svg]:text-accent-foreground ${flashBtn === "branch" ? "cp-flash-success" : ""} ${shakeBtn === "branch" ? "cp-shake-error" : ""}`}
+                  disabled={git.isLoading}
+                  title="Switch branch"
+                >
+                  {git.isLoading && flashBtn !== "branch" && shakeBtn !== "branch" ? (
+                    <Loader2 className="h-3 w-3 text-foreground animate-spin" />
+                  ) : (
+                    <GitBranch className="h-3 w-3 text-foreground" />
+                  )}
+                  <span className="text-foreground">{gitStatus.branch}</span>
+                  <ChevronDown className="h-3 w-3 text-foreground/70" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {localBranches.map((b) => (
+                  <DropdownMenuItem
+                    key={b.name}
+                    onClick={() => void handleGitCheckout(b.name)}
+                  >
+                    <Check className={`mr-2 h-3.5 w-3.5 ${b.is_current ? "text-foreground" : "opacity-0"}`} />
+                    <span>{b.name}</span>
+                  </DropdownMenuItem>
+                ))}
+                {remoteOnlyBranches.length > 0 && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuLabel>Remote branches</DropdownMenuLabel>
+                    {remoteOnlyBranches.map((b) => {
+                      const name = b.name.replace(/^[^/]+\//, "");
+                      return (
+                        <DropdownMenuItem
+                          key={b.name}
+                          onClick={() => void handleGitCheckout(name)}
+                        >
+                          <Check className="mr-2 h-3.5 w-3.5 opacity-0" />
+                          <span>{name}</span>
+                        </DropdownMenuItem>
+                      );
+                    })}
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
             {gitStatus.ahead !== null && gitStatus.ahead > 0 && (
               <span className="text-primary">↑{gitStatus.ahead}</span>
             )}

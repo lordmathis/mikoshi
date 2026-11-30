@@ -38,6 +38,11 @@ class GitCommitRequest(BaseModel):
     message: str
 
 
+class GitCheckoutRequest(BaseModel):
+    branch: str
+    create: bool = False
+
+
 def _serialize_workspace(workspace) -> dict:
     return {
         "id": workspace.id,
@@ -287,6 +292,29 @@ async def git_commit(request: Request, workspace_id: str, body: GitCommitRequest
         app_config.workspace.git_user_name,
         app_config.workspace.git_user_email,
     )
+    return {"success": result.success, "output": result.output}
+
+
+@router.get("/{workspace_id}/git/branches")
+async def git_branches(request: Request, workspace_id: str):
+    svc, _ = await _build_git_service(request, workspace_id)
+    branches = await svc.list_branches()
+    return {
+        "branches": [
+            {"name": b.name, "is_current": b.is_current, "is_remote": b.is_remote}
+            for b in branches
+        ]
+    }
+
+
+@router.post("/{workspace_id}/git/checkout")
+async def git_checkout(request: Request, workspace_id: str, body: GitCheckoutRequest):
+    svc, _ = await _build_git_service(request, workspace_id)
+    result = await svc.checkout(body.branch, body.create)
+    if result.success:
+        workspace_service = _get_workspace_service(request)
+        if workspace_service.indexer:
+            workspace_service.indexer.notify_sync(workspace_id)
     return {"success": result.success, "output": result.output}
 
 

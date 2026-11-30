@@ -122,6 +122,13 @@ class GitResult:
     head_hash: str | None = None
 
 
+@dataclass
+class GitBranch:
+    name: str
+    is_current: bool = False
+    is_remote: bool = False
+
+
 class GitService:
     def __init__(self, workspace_dir: str, workspace_id: str):
         self._dir = workspace_dir
@@ -222,6 +229,30 @@ class GitService:
     async def branches(self) -> str:
         """Raw `git branch -a` output (or the error message)."""
         return (await self._run_git(["branch", "-a"]))[1]
+
+    async def list_branches(self) -> list[GitBranch]:
+        ok, output = await self._run_git(["branch", "-a"])
+        if not ok:
+            return []
+
+        branches: list[GitBranch] = []
+        for line in output.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            is_current = line.startswith("* ")
+            line = line.removeprefix("* ").removeprefix("+ ")
+            if line.startswith("("):
+                continue
+            is_remote = line.startswith("remotes/")
+            if is_remote:
+                line = line.removeprefix("remotes/")
+                if " -> " in line:
+                    continue
+            branches.append(
+                GitBranch(name=line, is_current=is_current, is_remote=is_remote)
+            )
+        return branches
 
     async def pull(self, auth_env_vars: dict[str, str] | None = None) -> GitResult:
         ok, output = await self._run_git(["pull"], timeout=120, env=auth_env_vars)
