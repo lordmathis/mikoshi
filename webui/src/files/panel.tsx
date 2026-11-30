@@ -63,7 +63,7 @@ export function Panel({
       >
         <div className="flex items-center gap-2 min-w-0">
           <File className="h-4 w-4 text-primary/60 flex-shrink-0" />
-          <span className="cp-label text-foreground truncate">
+          <span className="font-mono text-xs text-foreground truncate">
             {fileName}
             {isDirty && <span className="ml-1.5 inline-block h-2 w-2 rounded-full bg-cp-yellow" />}
           </span>
