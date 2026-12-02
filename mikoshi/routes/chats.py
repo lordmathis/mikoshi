@@ -240,6 +240,15 @@ async def get_chat(request: Request, chat_id: str):
     return serialize_chat(chat, messages=messages, files_by_id=files_by_id)
 
 
+@router.get("/chats/{chat_id}/title")
+async def get_chat_title(request: Request, chat_id: str):
+    database = request.app.state.database
+    chat = database.get_chat(chat_id)
+    if not chat:
+        raise HTTPException(status_code=404, detail=f"Chat '{chat_id}' not found")
+    return {"chat_id": chat.id, "title": chat.title}
+
+
 @router.delete("/chats/{chat_id}")
 async def delete_chat(request: Request, chat_id: str):
     database = request.app.state.database

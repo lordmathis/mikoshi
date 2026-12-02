@@ -142,6 +142,15 @@ async def monkeypatch_asyncio_sleep(monkeypatch):
     monkeypatch.setattr("mikoshi.agents.base.asyncio.sleep", fake_sleep)
 
 
+async def _await_background_tasks():
+    """Let fire-and-forget tasks (e.g. title generation) run to completion."""
+    from mikoshi import tasks as mikoshi_tasks
+
+    pending = [t for t in list(mikoshi_tasks._tasks) if not t.done()]
+    if pending:
+        await asyncio.wait(pending, timeout=5)
+
+
 class TestPrepareRetry:
     def test_keeps_unanswered_user_message(self, db):
         # Failed turn: trailing user message with no assistant reply after it.
@@ -207,7 +216,7 @@ class TestToolErrorReturnedToLLM:
         assert "MCP timed out" in messages[0]["content"]
 
 
-class TestChatTitleSkippedOnFailedTurn:
+class TestChatTitleBackground:
     @pytest.mark.asyncio
     async def test_failed_turn_emits_error_and_skips_title(self, db, monkeypatch):
         await monkeypatch_asyncio_sleep(monkeypatch)
@@ -216,10 +225,10 @@ class TestChatTitleSkippedOnFailedTurn:
         agent = _make_agent(db, chat.id, llm)
         title_calls = []
 
-        async def fake_generate_title(queue):
+        def fake_schedule():
             title_calls.append(True)
 
-        agent._generate_title = fake_generate_title
+        agent._schedule_title_generation = fake_schedule
         queue = asyncio.Queue()
 
         await agent.chat("hello", queue)
@@ -229,16 +238,16 @@ class TestChatTitleSkippedOnFailedTurn:
         assert [e.type for e in events][-2:] == ["error", "done"]
 
     @pytest.mark.asyncio
-    async def test_successful_turn_generates_title(self, db):
+    async def test_successful_turn_schedules_title(self, db):
         chat = db.create_chat()
         llm = _ScriptedLLM()
         agent = _make_agent(db, chat.id, llm)
         title_calls = []
 
-        async def fake_generate_title(queue):
+        def fake_schedule():
             title_calls.append(True)
 
-        agent._generate_title = fake_generate_title
+        agent._schedule_title_generation = fake_schedule
         queue = asyncio.Queue()
 
         await agent.chat("hello", queue)
@@ -248,33 +257,46 @@ class TestChatTitleSkippedOnFailedTurn:
         assert events[-1].type == "done"
 
     @pytest.mark.asyncio
-    async def test_successful_turn_emits_chat_renamed_before_done(self, db):
+    async def test_done_not_held_back_by_title_generation(self, db):
         chat = db.create_chat()
-        llm = _ScriptedLLM(response=_response("Fix Login Bug"))
+        release = asyncio.Event()
+        calls = {"n": 0}
+
+        async def completion(**kwargs):
+            # First call is the turn; second is the background title task.
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _response("Fix Login Bug")
+            await release.wait()
+            return _response("Fix Login Bug")
+
+        llm = _ScriptedLLM()
+        llm.chat_completion = completion
         agent = _make_agent(db, chat.id, llm)
         queue = asyncio.Queue()
 
         await agent.chat("hello", queue)
 
         events = _drain(queue)
-        types = [e.type for e in events]
-        assert "chat_renamed" in types
-        assert types.index("chat_renamed") < types.index("done")
-        renamed = next(e for e in events if e.type == "chat_renamed")
-        assert renamed.data == {"chat_id": chat.id, "title": "Fix Login Bug"}
+        assert events[-1].type == "done"
+        assert all(e.type != "chat_renamed" for e in events)
+        assert db.get_chat(chat.id).title == "Untitled Chat"
+
+        release.set()
+        await _await_background_tasks()
         assert db.get_chat(chat.id).title == "Fix Login Bug"
 
     @pytest.mark.asyncio
-    async def test_already_titled_chat_emits_no_rename_event(self, db):
+    async def test_already_titled_chat_skips_title_generation(self, db):
         chat = db.create_chat(title="Named already")
         llm = _ScriptedLLM(response=_response("New Title"))
         agent = _make_agent(db, chat.id, llm)
         queue = asyncio.Queue()
 
         await agent.chat("hello", queue)
+        await _await_background_tasks()
 
-        events = _drain(queue)
-        assert all(e.type != "chat_renamed" for e in events)
+        assert llm.calls == 1
         assert db.get_chat(chat.id).title == "Named already"
 
 

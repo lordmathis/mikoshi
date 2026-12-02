@@ -58,6 +58,7 @@ describe("useMessages", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it("does not append old chat's stream events after switching chats", async () => {
@@ -141,6 +142,96 @@ describe("useMessages", () => {
     });
   });
 
+  it("polls for the generated title after the turn and applies it", async () => {
+    vi.mocked(api.getChat).mockResolvedValue({
+      ...chat("chat-a", []),
+      title: "Untitled Chat",
+    });
+    const getChatTitle = vi
+      .spyOn(api, "getChatTitle")
+      .mockResolvedValueOnce({ chat_id: "chat-a", title: "Untitled Chat" })
+      .mockResolvedValue({ chat_id: "chat-a", title: "Granola Guide" });
+    const manual = manualStream();
+    vi.spyOn(api, "streamMessage").mockImplementation(async function* () {
+      yield* manual.stream();
+    });
+    const onChatRenamed = vi.fn();
+
+    const { result } = renderHook(
+      ({ id }) => useMessages(id, undefined, onChatRenamed),
+      { initialProps: { id: "chat-a" } }
+    );
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    let sendPromise: Promise<void> | undefined;
+    act(() => {
+      sendPromise = result.current.send("hello", []);
+    });
+    await waitFor(() =>
+      expect(result.current.messages.some((m) => m.content === "hello")).toBe(true)
+    );
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        manual.end();
+        await sendPromise;
+      });
+      expect(getChatTitle).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(getChatTitle).toHaveBeenCalledTimes(1);
+      expect(result.current.chat?.title).toBe("Untitled Chat");
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(result.current.chat?.title).toBe("Granola Guide");
+      expect(onChatRenamed).toHaveBeenCalledWith("chat-a", "Granola Guide");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not poll for a title when the chat is already named", async () => {
+    const getChatTitle = vi
+      .spyOn(api, "getChatTitle")
+      .mockResolvedValue({ chat_id: "chat-a", title: "x" });
+    const manual = manualStream();
+    vi.spyOn(api, "streamMessage").mockImplementation(async function* () {
+      yield* manual.stream();
+    });
+
+    const { result } = renderHook(() => useMessages("chat-a"), {
+      initialProps: { id: "chat-a" },
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+
+    let sendPromise: Promise<void> | undefined;
+    act(() => {
+      sendPromise = result.current.send("hello", []);
+    });
+    await waitFor(() =>
+      expect(result.current.messages.some((m) => m.content === "hello")).toBe(true)
+    );
+
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        manual.end();
+        await sendPromise;
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(getChatTitle).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("notifies with the last assistant message when the response completes", async () => {
     const notify = vi.spyOn(notifications, "notifyWhenHidden").mockImplementation(() => {});
     const manual = manualStream();
@@ -198,6 +289,7 @@ describe("useMessages", () => {
           message_id: "m1",
           tool_name: "shell",
           arguments: { cmd: "ls" },
+          rule: null,
         },
       });
     });

@@ -351,6 +351,10 @@ class ApiClient {
     return this.request(`/chats/${chatId}`);
   }
 
+  async getChatTitle(chatId: string): Promise<ChatRenamedEvent> {
+    return this.request(`/chats/${chatId}/title`);
+  }
+
   async getStreamStatus(chatId: string): Promise<{ active: boolean }> {
     return this.request(`/chats/${chatId}/stream-status`);
   }

@@ -1,11 +1,9 @@
-import asyncio
 import logging
-from typing import List, Optional
+from typing import List
 
 from openai.types.chat import ChatCompletionMessageParam
 
 from mikoshi.agents.context.messages import extract_text_content
-from mikoshi.agents.streaming import StreamEvent
 from mikoshi.db.db import Database
 from mikoshi.providers.clients import LLMClient
 
@@ -31,19 +29,25 @@ USER_PROMPT_TEMPLATE = """Generate a short title for this conversation:
 {conversation}"""
 
 
+_in_flight: set[str] = set()
+
+
 async def generate_title(
     chat_id: str,
     db: Database,
     llm_client: LLMClient,
     model_id: str,
-    queue: Optional[asyncio.Queue] = None,
 ) -> None:
     """Generate a title for the chat if it's still 'Untitled Chat'.
 
-    Runs inline in the agent turn; when a stream queue is provided the
-    new title is announced as a chat_renamed event so clients can update
-    the sidebar without a refetch.
+    Runs as a detached background task after the turn; clients pick the
+    title up via GET /chats/{id}/title, not from the turn's stream.
     """
+    # A follow-up turn finishing before the title task would schedule a
+    # duplicate LLM call; collapse them.
+    if chat_id in _in_flight:
+        return
+    _in_flight.add(chat_id)
     try:
         chat = db.get_chat(chat_id)
         if not chat or chat.title not in (None, "", "Untitled Chat"):
@@ -83,12 +87,7 @@ async def generate_title(
                 if title:
                     logger.info(f"Generated chat title: '{title}'")
                     db.update_chat(chat_id, title=title)
-                    if queue is not None:
-                        await queue.put(
-                            StreamEvent(
-                                type="chat_renamed",
-                                data={"chat_id": chat_id, "title": title},
-                            )
-                        )
     except Exception as e:
         logger.warning(f"Failed to generate title for chat {chat_id}: {e}")
+    finally:
+        _in_flight.discard(chat_id)

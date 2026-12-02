@@ -289,6 +289,20 @@ class TestGetChat:
         assert msgs[0]["files"][0]["filename"] == "doc.txt"
 
 
+class TestGetChatTitle:
+    @pytest.mark.asyncio
+    async def test_returns_title(self, client, db):
+        chat = db.create_chat(title="Granola Guide")
+        resp = await client.get(f"/api/chats/{chat.id}/title")
+        assert resp.status_code == 200
+        assert resp.json() == {"chat_id": chat.id, "title": "Granola Guide"}
+
+    @pytest.mark.asyncio
+    async def test_not_found(self, client):
+        resp = await client.get("/api/chats/nonexistent/title")
+        assert resp.status_code == 404
+
+
 class TestDeleteChat:
     @pytest.mark.asyncio
     async def test_delete_removes_from_db(self, client, db):

@@ -36,6 +36,10 @@ function isAbortError(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
 }
 
+const TITLE_POLL_INTERVAL_MS = 2000;
+const TITLE_POLL_ATTEMPTS = 8;
+const UNTITLED_CHAT = "Untitled Chat";
+
 function errorMessage(content: string, sequence: number): Message {
   return {
     id: `error-${Date.now()}`,
@@ -59,6 +63,7 @@ export function useMessages(
   const [loadError, setLoadError] = useState<{ message: string; status: number | null } | null>(null);
   const [loadedChatId, setLoadedChatId] = useState<string | undefined>(undefined);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const titlePollAbortRef = useRef<AbortController | null>(null);
   const pendingApprovalsRef = useRef<Record<string, PendingApproval>>({});
   pendingApprovalsRef.current = pendingApprovals;
   const chatIdRef = useRef(chatId);
@@ -135,6 +140,37 @@ export function useMessages(
     return controller;
   }, []);
 
+  const applyTitle = useCallback(
+    (renamedChatId: string, title: string) => {
+      setChat((prev) => (prev && prev.id === renamedChatId ? { ...prev, title } : prev));
+      onChatRenamed?.(renamedChatId, title);
+    },
+    [onChatRenamed]
+  );
+
+  const pollForTitle = useCallback(
+    async (polledChatId: string) => {
+      titlePollAbortRef.current?.abort();
+      const controller = new AbortController();
+      titlePollAbortRef.current = controller;
+      for (let attempt = 0; attempt < TITLE_POLL_ATTEMPTS; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, TITLE_POLL_INTERVAL_MS));
+        if (controller.signal.aborted || chatIdRef.current !== polledChatId) return;
+        try {
+          const { title } = await api.getChatTitle(polledChatId);
+          if (controller.signal.aborted || chatIdRef.current !== polledChatId) return;
+          if (title && title !== UNTITLED_CHAT) {
+            applyTitle(polledChatId, title);
+            return;
+          }
+        } catch {
+          return;
+        }
+      }
+    },
+    [applyTitle]
+  );
+
   const handleEvent = useCallback(
     (event: { type: string; data: unknown }) => {
       if (event.type === "message") {
@@ -182,15 +218,14 @@ export function useMessages(
         );
       } else if (event.type === "chat_renamed") {
         const { chat_id, title } = event.data as ChatRenamedEvent;
-        setChat((prev) => (prev && prev.id === chat_id ? { ...prev, title } : prev));
-        onChatRenamed?.(chat_id, title);
+        applyTitle(chat_id, title);
       } else if (event.type === "error") {
         const errMsg = (event.data as { message: string }).message;
         console.error('[Messages] error event:', errMsg);
         setMessages((prev) => [...prev, errorMessage(errMsg, prev.length)]);
       }
     },
-    [onWorkspaceChange, onChatRenamed]
+    [onWorkspaceChange, applyTitle]
   );
 
   useEffect(() => {
@@ -235,18 +270,27 @@ export function useMessages(
       }
     };
     void fetchInitial();
-    return () => abortController.abort();
+    return () => {
+      abortController.abort();
+      titlePollAbortRef.current?.abort();
+    };
   }, [chatId, reloadMessages, loadDefaultSettings, handleEvent, beginStream]);
 
   useEffect(() => {
     if (wasSendingRef.current && !isSending) {
+      const finishedChat = chatRef.current;
+      // The auto-title runs as a background task after the turn; fetch it
+      // when it lands so the header and sidebar update without a reload.
+      if (finishedChat && (!finishedChat.title || finishedChat.title === UNTITLED_CHAT)) {
+        void pollForTitle(finishedChat.id);
+      }
       const content = lastAssistantRef.current;
       if (content) {
-        notifications.notifyWhenHidden(chatRef.current?.title ?? "Mikoshi", content);
+        notifications.notifyWhenHidden(finishedChat?.title ?? "Mikoshi", content);
       }
     }
     wasSendingRef.current = isSending;
-  }, [isSending]);
+  }, [isSending, pollForTitle]);
 
   const send = useCallback(async (text: string, files: FileResource[]) => {
     if (!chatId) return;
